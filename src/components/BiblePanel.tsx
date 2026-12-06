@@ -1,15 +1,22 @@
 import React, {useMemo, useState} from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   BookOpen,
   Check,
   CloudDownload,
   Columns2,
   Download,
   Globe,
+  ListOrdered,
+  Play,
+  Plus,
   RefreshCw,
   Rows2,
   Search,
+  Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   FEATURED_INTERNET_BIBLES,
@@ -40,6 +47,13 @@ interface BiblePanelProps {
   filteredVerseIds: string[] | null;
   activeVerseId: string | null;
   onPresentVerse: (verse: BibleVerse) => void;
+  queuedVerses: BibleVerse[];
+  onToggleQueueVerse: (verse: BibleVerse) => void;
+  onQueueVersesBatch: (verses: BibleVerse[]) => void;
+  onMoveQueueVerse: (index: number, dir: -1 | 1) => void;
+  onRemoveQueueVerse: (index: number) => void;
+  onClearQueue: () => void;
+  onPresentQueue: () => void;
   offlinePacks: OfflinePackStatus[];
   onDownloadPack: (code: BibleLanguageCode) => void;
   onDownloadInternetBible: (
@@ -64,6 +78,13 @@ export const BiblePanel: React.FC<BiblePanelProps> = ({
   filteredVerseIds,
   activeVerseId,
   onPresentVerse,
+  queuedVerses,
+  onToggleQueueVerse,
+  onQueueVersesBatch,
+  onMoveQueueVerse,
+  onRemoveQueueVerse,
+  onClearQueue,
+  onPresentQueue,
   offlinePacks,
   onDownloadPack,
   onDownloadInternetBible,
@@ -542,10 +563,117 @@ export const BiblePanel: React.FC<BiblePanelProps> = ({
           Import JSON
           <input type="file" accept=".json" onChange={handleFileChange} className="hidden" />
         </label>
+
+        {visibleVerses.length > 1 && (
+          <button
+            type="button"
+            onClick={() => onQueueVersesBatch(visibleVerses.slice(0, 15))}
+            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title="Add visible Bible verses (up to 15) into Opened Texts Queue"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Queue Shown
+          </button>
+        )}
       </div>
 
       {importNotice && (
         <p className="text-xs text-emerald-600 dark:text-emerald-400">{importNotice}</p>
+      )}
+
+      {/* Multi-Text Opened Bible Passages Queue */}
+      {queuedVerses.length > 0 && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 dark:bg-amber-500/10 p-3.5 flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ListOrdered className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              <span className="text-xs font-semibold text-stone-900 dark:text-stone-100">
+                Opened Bible Texts ({queuedVerses.length})
+              </span>
+              <span className="text-xs text-stone-500 dark:text-stone-400">
+                Use Next / Prev or Arrow keys to move through queued scriptures in order.
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onPresentQueue}
+                className="inline-flex items-center gap-1 rounded-md bg-amber-600 hover:bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+              >
+                <Play className="w-3 h-3" />
+                Present Fullscreen
+              </button>
+              <button
+                type="button"
+                onClick={onClearQueue}
+                className="inline-flex items-center gap-1 rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2 py-1.5 text-xs font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 className="w-3 h-3" />
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col divide-y divide-stone-200/80 dark:divide-stone-800 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900/70 max-h-44 overflow-y-auto">
+            {queuedVerses.map((qv, idx) => {
+              const isPresenting = qv.id === activeVerseId;
+              return (
+                <div
+                  key={qv.id}
+                  className={`flex items-center justify-between gap-2 px-3 py-1.5 text-xs ${
+                    isPresenting ? 'bg-amber-500/15' : ''
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onPresentVerse(qv)}
+                    className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <span className="font-mono-tabular font-semibold text-amber-700 dark:text-amber-400 shrink-0">
+                      {idx + 1}.
+                    </span>
+                    <span className="font-semibold text-stone-900 dark:text-stone-100 whitespace-nowrap">
+                      {qv.bookName} {qv.chapter}:{qv.verse}
+                    </span>
+                    <span className="text-stone-500 dark:text-stone-400 truncate">
+                      {qv.text}
+                    </span>
+                  </button>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onMoveQueueVerse(idx, -1)}
+                      disabled={idx === 0}
+                      className="p-1 rounded hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-500 disabled:opacity-30 cursor-pointer"
+                      aria-label="Move verse up"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onMoveQueueVerse(idx, 1)}
+                      disabled={idx === queuedVerses.length - 1}
+                      className="p-1 rounded hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-500 disabled:opacity-30 cursor-pointer"
+                      aria-label="Move verse down"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveQueueVerse(idx)}
+                      className="p-1 rounded hover:bg-red-500/10 text-stone-400 hover:text-red-500 cursor-pointer"
+                      aria-label="Remove from queue"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       )}
 
       {/* Scripture Verse Rows */}
@@ -558,27 +686,55 @@ export const BiblePanel: React.FC<BiblePanelProps> = ({
         ) : (
           visibleVerses.map((v) => {
             const isSelected = v.id === activeVerseId;
+            const queueIdx = queuedVerses.findIndex((q) => q.id === v.id);
+            const isQueued = queueIdx >= 0;
             return (
-              <button
+              <div
                 key={v.id}
-                type="button"
-                onClick={() => onPresentVerse(v)}
-                className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
+                className={`px-4 py-3 flex items-start justify-between gap-3 transition-colors ${
                   isSelected
                     ? 'bg-amber-500/10 dark:bg-amber-500/15'
                     : 'hover:bg-stone-50 dark:hover:bg-stone-800/60'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="text-xs font-semibold text-amber-700 dark:text-amber-400 font-mono-tabular">
-                    {v.bookName} {v.chapter}:{v.verse}
-                  </span>
-                  <span className="text-xs text-stone-400">Click to present</span>
-                </div>
-                <p className="text-sm text-stone-800 dark:text-stone-200 leading-relaxed">
-                  {v.text}
-                </p>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => onPresentVerse(v)}
+                  className="flex-1 text-left min-w-0 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-xs font-semibold text-amber-700 dark:text-amber-400 font-mono-tabular">
+                      {v.bookName} {v.chapter}:{v.verse}
+                    </span>
+                    <span className="text-xs text-stone-400">Click to present fullscreen</span>
+                  </div>
+                  <p className="text-sm text-stone-800 dark:text-stone-200 leading-relaxed">
+                    {v.text}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onToggleQueueVerse(v)}
+                  className={`mt-0.5 inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    isQueued
+                      ? 'bg-amber-600 text-white hover:bg-amber-500'
+                      : 'border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 text-stone-700 dark:text-stone-300 hover:border-amber-500'
+                  }`}
+                >
+                  {isQueued ? (
+                    <>
+                      <Check className="w-3 h-3" />
+                      Queued #{queueIdx + 1}
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-3 h-3" />
+                      Queue
+                    </>
+                  )}
+                </button>
+              </div>
             );
           })
         )}

@@ -1,9 +1,13 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  AlertCircle,
+  CheckCircle2,
+  FlaskConical,
   HelpCircle,
   Mic,
   MicOff,
   Moon,
+  RefreshCw,
   Sun,
   Terminal,
   WifiOff,
@@ -30,6 +34,7 @@ import {pluginManager} from './core/PluginManager';
 import {BIBLE_BOOKS, BIBLE_VERSIONS, buildBuiltInBibleVerses} from './data/bibleData';
 import {BUILT_IN_SDA_HYMNS} from './data/sdaHymnal';
 import {BUILT_IN_THEMES} from './data/themes';
+import {useDisplayScreens} from './hooks/useDisplayScreens';
 import {useSearchWorker} from './hooks/useSearchWorker';
 import {useVocalControl} from './hooks/useVocalControl';
 import {
@@ -87,6 +92,32 @@ export default function App() {
   const [presentationMode, setPresentationMode] = useState<'bible' | 'hymn'>('bible');
   const [isBlank, setIsBlank] = useState(false);
   const [lowerThirdText, setLowerThirdText] = useState<string | null>(null);
+  const [isFullscreenStage, setIsFullscreenStage] = useState(false);
+  const [autoFullscreenBible, setAutoFullscreenBible] = useState(true);
+  const [scriptureQueueIds, setScriptureQueueIds] = useState<string[]>([]);
+
+  const isProjectorWindow = useMemo(
+    () => new URLSearchParams(window.location.search).get('projector') === '1',
+    []
+  );
+  const [remoteProjectorSnapshot, setRemoteProjectorSnapshot] = useState<{
+    slide: PresentationSlide;
+    theme: StageTheme;
+    fontScale: number;
+    dualLayout: DualLanguageLayout;
+    lowerThirdText: string | null;
+    isBlank: boolean;
+    audioTimeSec: number;
+  } | null>(null);
+
+  const {
+    screens,
+    selectedScreenId,
+    selectScreen,
+    detectDisplays,
+    getTargetRawScreen,
+    screenNotice,
+  } = useDisplayScreens();
 
   // Audio, Plugins & Offline Vault
   const [audioState, setAudioState] = useState<AudioPlaybackState>(() => audioEngine.getState());
@@ -96,7 +127,7 @@ export default function App() {
   const [syncProgress, setSyncProgress] = useState<{done: number; total: number} | null>(null);
   const [manualCommand, setManualCommand] = useState('');
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
-  const [voiceModalTab, setVoiceModalTab] = useState<'tutorial' | 'debug'>('tutorial');
+  const [voiceModalTab, setVoiceModalTab] = useState<'test' | 'tutorial' | 'debug'>('test');
 
   // Web Worker Multi-Threaded Search & Voice NLP
   const {searchHymns, searchBible, parseVoice} = useSearchWorker(hymns, verses, BIBLE_BOOKS);
@@ -118,6 +149,8 @@ export default function App() {
         savedAggreyFontName,
         savedDualLayout,
         savedInternetBibles,
+        savedAutoFullscreen,
+        savedScriptureQueue,
         usageMb,
       ] = await Promise.all([
         offlineStore.getAllAudioTracks(),
@@ -133,11 +166,15 @@ export default function App() {
         offlineStore.getSetting<string>('aggreyFontName'),
         offlineStore.getSetting<DualLanguageLayout>('dualLayout'),
         offlineStore.getSetting<BibleVersionMeta[]>('installedInternetBibles'),
+        offlineStore.getSetting<boolean>('autoFullscreenBible'),
+        offlineStore.getSetting<string[]>('scriptureQueueIds'),
         offlineStore.getEstimatedUsageMb(),
       ]);
 
       if (savedHymnalLang) setHymnalLanguage(savedHymnalLang);
       if (savedDualLayout) setDualLayout(savedDualLayout);
+      if (savedAutoFullscreen !== null) setAutoFullscreenBible(savedAutoFullscreen);
+      if (Array.isArray(savedScriptureQueue)) setScriptureQueueIds(savedScriptureQueue);
       if (savedInternetBibles && savedInternetBibles.length > 0) {
         setAvailableVersions([...BIBLE_VERSIONS, ...savedInternetBibles]);
       }
@@ -422,13 +459,96 @@ export default function App() {
     });
   }, [audioState, currentSlide]);
 
-  // Present Helpers
-  const presentVerse = useCallback((verse: BibleVerse) => {
-    setPresentationMode('bible');
-    setActiveBibleVersion(verse.version);
-    setActiveVerseId(verse.id);
-    setIsBlank(false);
+  // Queued Multi-Text Scripture Navigation
+  const queuedVerses = useMemo(() => {
+    const verseMap = new Map(verses.map((v) => [v.id, v]));
+    return scriptureQueueIds
+      .map((id) => verseMap.get(id))
+      .filter((v): v is BibleVerse => Boolean(v));
+  }, [verses, scriptureQueueIds]);
+
+  const activeQueueIndex = useMemo(
+    () => (activeVerseId ? queuedVerses.findIndex((v) => v.id === activeVerseId) : -1),
+    [queuedVerses, activeVerseId]
+  );
+
+  const persistScriptureQueue = useCallback((nextIds: string[]) => {
+    setScriptureQueueIds(nextIds);
+    void offlineStore.setSetting('scriptureQueueIds', nextIds);
   }, []);
+
+  const handleToggleQueueVerse = useCallback(
+    (verse: BibleVerse) => {
+      const exists = scriptureQueueIds.includes(verse.id);
+      const next = exists
+        ? scriptureQueueIds.filter((id) => id !== verse.id)
+        : [...scriptureQueueIds, verse.id];
+      persistScriptureQueue(next);
+    },
+    [scriptureQueueIds, persistScriptureQueue]
+  );
+
+  const handleQueueVersesBatch = useCallback(
+    (batch: BibleVerse[]) => {
+      const existing = new Set(scriptureQueueIds);
+      const merged = [...scriptureQueueIds];
+      for (const v of batch) {
+        if (!existing.has(v.id)) {
+          existing.add(v.id);
+          merged.push(v.id);
+        }
+      }
+      persistScriptureQueue(merged);
+    },
+    [scriptureQueueIds, persistScriptureQueue]
+  );
+
+  const handleMoveQueueVerse = useCallback(
+    (index: number, dir: -1 | 1) => {
+      const nextIdx = index + dir;
+      if (nextIdx < 0 || nextIdx >= scriptureQueueIds.length) return;
+      const copy = [...scriptureQueueIds];
+      [copy[index], copy[nextIdx]] = [copy[nextIdx], copy[index]];
+      persistScriptureQueue(copy);
+    },
+    [scriptureQueueIds, persistScriptureQueue]
+  );
+
+  const handleRemoveQueueVerse = useCallback(
+    (index: number) => {
+      const copy = scriptureQueueIds.filter((_, i) => i !== index);
+      persistScriptureQueue(copy);
+    },
+    [scriptureQueueIds, persistScriptureQueue]
+  );
+
+  const handleClearQueue = useCallback(() => {
+    persistScriptureQueue([]);
+  }, [persistScriptureQueue]);
+
+  // Present Helpers
+  const presentVerse = useCallback(
+    (verse: BibleVerse) => {
+      setPresentationMode('bible');
+      setActiveBibleVersion(verse.version);
+      setActiveVerseId(verse.id);
+      setIsBlank(false);
+      if (autoFullscreenBible) {
+        setIsFullscreenStage(true);
+      }
+    },
+    [autoFullscreenBible]
+  );
+
+  const handlePresentQueue = useCallback(() => {
+    if (queuedVerses.length === 0) return;
+    const first = queuedVerses[0];
+    setPresentationMode('bible');
+    setActiveBibleVersion(first.version);
+    setActiveVerseId(first.id);
+    setIsBlank(false);
+    setIsFullscreenStage(true);
+  }, [queuedVerses]);
 
   const presentHymn = useCallback(
     async (hymn: Hymn, playAudio: boolean) => {
@@ -450,7 +570,7 @@ export default function App() {
     [localTracks]
   );
 
-  // Slide Next / Previous navigation
+  // Slide Next / Previous navigation (steps through opened Bible queue when active, otherwise sequential chapter verses)
   const handleNextSlide = useCallback(() => {
     if (presentationMode === 'hymn' && activeHymn) {
       const total =
@@ -462,6 +582,16 @@ export default function App() {
       }
       return;
     }
+
+    if (queuedVerses.length > 0 && activeQueueIndex >= 0) {
+      if (activeQueueIndex < queuedVerses.length - 1) {
+        const nextV = queuedVerses[activeQueueIndex + 1];
+        setActiveBibleVersion(nextV.version);
+        setActiveVerseId(nextV.id);
+      }
+      return;
+    }
+
     const versionVerses = verses.filter((v) => v.version === activeBibleVersion);
     const idx = versionVerses.findIndex((v) => v.id === activeVerseId);
     if (idx >= 0 && idx < versionVerses.length - 1) {
@@ -472,6 +602,8 @@ export default function App() {
     activeHymn,
     activeStanzaIdx,
     hymnalLanguage,
+    queuedVerses,
+    activeQueueIndex,
     verses,
     activeBibleVersion,
     activeVerseId,
@@ -484,12 +616,31 @@ export default function App() {
       }
       return;
     }
+
+    if (queuedVerses.length > 0 && activeQueueIndex >= 0) {
+      if (activeQueueIndex > 0) {
+        const prevV = queuedVerses[activeQueueIndex - 1];
+        setActiveBibleVersion(prevV.version);
+        setActiveVerseId(prevV.id);
+      }
+      return;
+    }
+
     const versionVerses = verses.filter((v) => v.version === activeBibleVersion);
     const idx = versionVerses.findIndex((v) => v.id === activeVerseId);
     if (idx > 0) {
       setActiveVerseId(versionVerses[idx - 1].id);
     }
-  }, [presentationMode, activeHymn, activeStanzaIdx, verses, activeBibleVersion, activeVerseId]);
+  }, [
+    presentationMode,
+    activeHymn,
+    activeStanzaIdx,
+    queuedVerses,
+    activeQueueIndex,
+    verses,
+    activeBibleVersion,
+    activeVerseId,
+  ]);
 
   // Keyboard Navigation
   useEffect(() => {
@@ -572,18 +723,90 @@ export default function App() {
 
   const {
     isListening,
+    isTestingVoice,
     voiceStatus,
+    speechEngineStage,
+    speechEngineMode,
+    activeEngineLabel,
+    changeSpeechEngineMode,
+    isTranscribing,
     speechLocale,
+    speechLangSetting,
+    changeSpeechLangSetting,
     isSupported,
     interimTranscript,
     lastHeardText,
     lastAction,
+    testHeardText,
+    testAction,
     speechError,
     voiceLogs,
     clearVoiceLogs,
     toggleListening,
+    toggleVoiceTest,
+    transcribeNow,
     submitManualCommand,
-  } = useVocalControl(activeBibleVersion, parseVoice, handleVoiceAction);
+    submitDryRunCommand,
+    micDetectionState,
+    micCount,
+    audioInputDevices,
+    selectedMicId,
+    selectMicDevice,
+    refreshMicrophones,
+    micLevel,
+    micPeakLevel,
+  } = useVocalControl(activeBibleVersion, parseVoice, handleVoiceAction, forcedOffline);
+
+  // BroadcastChannel + localStorage live sync for external ?projector=1 window
+  useEffect(() => {
+    if (isProjectorWindow) {
+      try {
+        const cached = localStorage.getItem('sanctuary-stage-snapshot');
+        if (cached) {
+          setRemoteProjectorSnapshot(JSON.parse(cached));
+        }
+      } catch {
+        // ignore
+      }
+      if (typeof BroadcastChannel === 'undefined') return;
+      const ch = new BroadcastChannel('sanctuary-stage-sync');
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'STAGE_SYNC' && ev.data.payload) {
+          setRemoteProjectorSnapshot(ev.data.payload);
+        }
+      };
+      return () => ch.close();
+    }
+
+    const payload = {
+      slide: currentSlide,
+      theme: activeTheme,
+      fontScale,
+      dualLayout,
+      lowerThirdText,
+      isBlank,
+      audioTimeSec: audioState.currentTime,
+    };
+    try {
+      localStorage.setItem('sanctuary-stage-snapshot', JSON.stringify(payload));
+    } catch {
+      // ignore quota
+    }
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel('sanctuary-stage-sync');
+      ch.postMessage({type: 'STAGE_SYNC', payload});
+      ch.close();
+    }
+  }, [
+    isProjectorWindow,
+    currentSlide,
+    activeTheme,
+    fontScale,
+    dualLayout,
+    lowerThirdText,
+    isBlank,
+    audioState.currentTime,
+  ]);
 
   // Sync Local Folder Handlers
   const processSyncedFiles = async (files: File[]) => {
@@ -950,6 +1173,39 @@ export default function App() {
     return t ? (t.hymnNumber ? `#${t.hymnNumber} · ${t.title}` : t.title) : null;
   }, [audioState.activeTrackId, localTracks]);
 
+  if (isProjectorWindow) {
+    const snap = remoteProjectorSnapshot;
+    return (
+      <StageCanvas
+        isProjectorWindow
+        slide={snap?.slide ?? currentSlide}
+        theme={snap?.theme ?? activeTheme}
+        fontScale={snap?.fontScale ?? fontScale}
+        dualLayout={snap?.dualLayout ?? dualLayout}
+        onChangeDualLayout={() => undefined}
+        lowerThirdText={snap?.lowerThirdText ?? lowerThirdText}
+        audioTimeSec={snap?.audioTimeSec ?? 0}
+        isBlank={snap?.isBlank ?? isBlank}
+        onToggleBlank={() => undefined}
+        onPrev={() => undefined}
+        onNext={() => undefined}
+        isFullscreenStage
+        onSetFullscreenStage={() => undefined}
+        autoFullscreenBible={false}
+        onToggleAutoFullscreenBible={() => undefined}
+        screens={screens}
+        selectedScreenId={selectedScreenId}
+        onSelectScreen={() => undefined}
+        onDetectDisplays={async () => undefined}
+        getTargetRawScreen={getTargetRawScreen}
+        screenNotice={null}
+        queuedVerses={[]}
+        activeQueueIndex={-1}
+        onPresentQueueItem={() => undefined}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-stone-50 dark:bg-[#0c0f14] text-stone-900 dark:text-stone-100 flex flex-col">
       {/* Strict 3-Zone Top Bar Contract */}
@@ -1110,17 +1366,84 @@ export default function App() {
               |
             </span>
 
-            <button
-              type="button"
-              onClick={() => {
-                setVoiceModalTab('tutorial');
-                setVoiceModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-700 px-2.5 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <HelpCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-              Voice Tutorial
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Always-visible Microphone Detection Indicator */}
+              <button
+                type="button"
+                onClick={() => void refreshMicrophones()}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                  micDetectionState === 'detected'
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : micDetectionState === 'permission-needed'
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      : micDetectionState === 'checking'
+                        ? 'border-stone-300 dark:border-stone-700 text-stone-600 dark:text-stone-300'
+                        : 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+                }`}
+                title="Click to detect and verify microphone input devices"
+              >
+                {micDetectionState === 'detected' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : micDetectionState === 'checking' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {micDetectionState === 'detected'
+                    ? `Mic Detected (${micCount})`
+                    : micDetectionState === 'permission-needed'
+                      ? 'Verify Mic'
+                      : micDetectionState === 'checking'
+                        ? 'Checking Mic'
+                        : micDetectionState === 'denied'
+                          ? 'Mic Blocked'
+                          : 'No Mic Found'}
+                </span>
+              </button>
+
+              <select
+                value={selectedMicId}
+                onChange={(e) => void selectMicDevice(e.target.value)}
+                className="rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-2 py-1.5 text-xs text-stone-700 dark:text-stone-200 max-w-[165px]"
+                aria-label="Select microphone input"
+                title="Select microphone input for Voice Control"
+              >
+                {audioInputDevices.map((mic) => (
+                  <option key={mic.deviceId} value={mic.deviceId}>
+                    {mic.label}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceModalTab('test');
+                  setVoiceModalOpen(true);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                  isTestingVoice
+                    ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800'
+                }`}
+              >
+                <FlaskConical className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                {isTestingVoice ? 'Testing Voice...' : 'Test Voice'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceModalTab('tutorial');
+                  setVoiceModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-700 px-2.5 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                Tutorial
+              </button>
+            </div>
 
             <button
               type="button"
@@ -1153,36 +1476,58 @@ export default function App() {
           </div>
         </div>
 
-        {(isListening || interimTranscript || lastHeardText || lastAction || speechError) && (
+        {(isListening || isTestingVoice || interimTranscript || lastHeardText || lastAction || speechError) && (
           <div className="max-w-[1440px] mx-auto px-6 pb-2.5 text-xs flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
               <span
                 className={`font-semibold whitespace-nowrap ${
-                  voiceStatus === 'listening'
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : voiceStatus === 'restarting'
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : voiceStatus === 'error'
-                        ? 'text-red-600 dark:text-red-400'
-                        : 'text-stone-500 dark:text-stone-400'
+                  isTestingVoice
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : voiceStatus === 'listening'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : voiceStatus === 'restarting'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : voiceStatus === 'error'
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-stone-500 dark:text-stone-400'
                 }`}
               >
-                {voiceStatus === 'listening'
-                  ? `Listening (${speechLocale})`
-                  : voiceStatus === 'restarting'
-                    ? 'Reconnecting mic...'
-                    : voiceStatus === 'error'
-                      ? 'Mic Error'
-                      : 'Voice Ready'}
+                {isTestingVoice
+                  ? `Testing Mic & Voice (${speechLocale})`
+                  : voiceStatus === 'listening'
+                    ? `Listening Live (${speechLocale})`
+                    : voiceStatus === 'restarting'
+                      ? 'Reconnecting mic...'
+                      : voiceStatus === 'error'
+                        ? 'Mic Error'
+                        : 'Voice Ready'}
               </span>
 
-              {interimTranscript && (
-                <span className="text-amber-700 dark:text-amber-300 font-medium truncate">
-                  Hearing live: &ldquo;{interimTranscript}&rdquo;
-                </span>
+              {(isListening || isTestingVoice) && (
+                <div
+                  className="w-16 h-1.5 rounded-full bg-stone-200 dark:bg-stone-800 overflow-hidden shrink-0"
+                  title={`Microphone live signal (${micLevel}%)`}
+                >
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-75"
+                    style={{width: `${micLevel}%`}}
+                  />
+                </div>
               )}
 
-              {!interimTranscript && lastHeardText && (
+              {isTranscribing ? (
+                <span className="text-amber-700 dark:text-amber-300 font-medium truncate">
+                  Transcribing spoken audio...
+                </span>
+              ) : interimTranscript ? (
+                <span className="text-amber-700 dark:text-amber-300 font-medium truncate">
+                  {activeEngineLabel === 'mic-stream'
+                    ? interimTranscript
+                    : `Hearing live: "${interimTranscript}"`}
+                </span>
+              ) : null}
+
+              {!isTranscribing && !interimTranscript && lastHeardText && (
                 <span className="text-stone-700 dark:text-stone-200 truncate">
                   Heard: &ldquo;{lastHeardText}&rdquo;
                 </span>
@@ -1242,6 +1587,13 @@ export default function App() {
               filteredVerseIds={filteredVerseIds}
               activeVerseId={activeVerseId}
               onPresentVerse={presentVerse}
+              queuedVerses={queuedVerses}
+              onToggleQueueVerse={handleToggleQueueVerse}
+              onQueueVersesBatch={handleQueueVersesBatch}
+              onMoveQueueVerse={handleMoveQueueVerse}
+              onRemoveQueueVerse={handleRemoveQueueVerse}
+              onClearQueue={handleClearQueue}
+              onPresentQueue={handlePresentQueue}
               offlinePacks={offlinePacks}
               onDownloadPack={(code) => void handleDownloadPack(code)}
               onDownloadInternetBible={handleDownloadInternetBible}
@@ -1343,6 +1695,22 @@ export default function App() {
                 : undefined
             }
             onSelectStanza={(idx) => setActiveStanzaIdx(idx)}
+            isFullscreenStage={isFullscreenStage}
+            onSetFullscreenStage={setIsFullscreenStage}
+            autoFullscreenBible={autoFullscreenBible}
+            onToggleAutoFullscreenBible={(val) => {
+              setAutoFullscreenBible(val);
+              void offlineStore.setSetting('autoFullscreenBible', val);
+            }}
+            screens={screens}
+            selectedScreenId={selectedScreenId}
+            onSelectScreen={selectScreen}
+            onDetectDisplays={detectDisplays}
+            getTargetRawScreen={getTargetRawScreen}
+            screenNotice={screenNotice}
+            queuedVerses={queuedVerses}
+            activeQueueIndex={activeQueueIndex}
+            onPresentQueueItem={presentVerse}
           />
 
           <AudioMixerDeck audioState={audioState} activeTrackTitle={activeTrackTitle} />
@@ -1354,16 +1722,38 @@ export default function App() {
         initialTab={voiceModalTab}
         onClose={() => setVoiceModalOpen(false)}
         isListening={isListening}
+        isTestingVoice={isTestingVoice}
         voiceStatus={voiceStatus}
+        speechEngineStage={speechEngineStage}
+        speechEngineMode={speechEngineMode}
+        activeEngineLabel={activeEngineLabel}
+        isTranscribing={isTranscribing}
+        onChangeSpeechEngineMode={changeSpeechEngineMode}
+        onTranscribeNow={transcribeNow}
         speechLocale={speechLocale}
+        speechLangSetting={speechLangSetting}
+        onChangeSpeechLang={changeSpeechLangSetting}
         isSupported={isSupported}
         interimTranscript={interimTranscript}
         lastHeardText={lastHeardText}
         lastAction={lastAction}
+        testHeardText={testHeardText}
+        testAction={testAction}
         speechError={speechError}
         voiceLogs={voiceLogs}
-        onToggleListening={toggleListening}
+        micDetectionState={micDetectionState}
+        micCount={micCount}
+        audioInputDevices={audioInputDevices}
+        selectedMicId={selectedMicId}
+        micLevel={micLevel}
+        micPeakLevel={micPeakLevel}
+        onSelectMic={(id) => void selectMicDevice(id)}
+        onRefreshMics={() => void refreshMicrophones()}
+        onToggleListening={() => void toggleListening()}
+        onToggleVoiceTest={() => void toggleVoiceTest()}
         onRunCommand={submitManualCommand}
+        onRunDryTestCommand={submitDryRunCommand}
+        onApplyTestActionToStage={handleVoiceAction}
         onClearLogs={clearVoiceLogs}
       />
 

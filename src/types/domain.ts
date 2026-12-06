@@ -35,6 +35,23 @@ export interface VoiceDebugEntry {
   confidence: number;
 }
 
+export interface ScreenDisplayOption {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+  isPrimary: boolean;
+  isInternal: boolean;
+}
+
+export interface MicrophoneDeviceOption {
+  deviceId: string;
+  label: string;
+  isDefault: boolean;
+}
+
 export interface BibleVerse {
   id: string;
   version: BibleLanguageCode;

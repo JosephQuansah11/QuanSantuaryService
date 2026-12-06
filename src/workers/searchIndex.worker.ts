@@ -79,20 +79,28 @@ function parseVoiceCommand(
   const cleaned = replaceSpokenNumbers(normalizeText(rawTranscript));
 
   // 1. Transport & Stage Navigation Commands
-  if (/\b(next verse|next stanza|next slide|forward|nächster|volgende|di hɔ)\b/.test(cleaned)) {
+  if (
+    /\b(next verse|next stanza|next slide|next passage|next scripture|next text|next reading|forward|nächster|volgende|di hɔ)\b/.test(
+      cleaned
+    )
+  ) {
     return {
       type: 'NEXT_SLIDE',
       rawTranscript,
       confidence: 0.96,
-      summary: 'Advance to next verse or stanza',
+      summary: 'Advance to next verse, scripture, or stanza',
     };
   }
-  if (/\b(previous verse|previous stanza|prev|go back|zurück|vorige)\b/.test(cleaned)) {
+  if (
+    /\b(previous verse|previous stanza|previous passage|previous scripture|previous text|previous reading|prev|go back|zurück|vorige)\b/.test(
+      cleaned
+    )
+  ) {
     return {
       type: 'PREV_SLIDE',
       rawTranscript,
       confidence: 0.96,
-      summary: 'Return to previous verse or stanza',
+      summary: 'Return to previous verse, scripture, or stanza',
     };
   }
   if (/\b(blank screen|clear screen|blackout|hide screen)\b/.test(cleaned)) {
