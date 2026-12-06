@@ -105,9 +105,9 @@ async function createApp() {
       const languageHint = typeof body.language === 'string' ? body.language.slice(0, 32) : 'en-US';
 
       const prompt = [
-        `Transcribe the spoken words in this microphone recording accurately (${languageHint} context, plus Akan/Twi Bible names like Yohane, Dwom, Genesis, Asante Twi, Akuapem Twi, German, Dutch, and SDA Hymn numbers).`,
-        'Output ONLY the exact words spoken, preserving numbers and verse references cleanly (e.g. "John 3:16" or "SDA Hymn 530").',
-        'If there is only silence, breathing, or background noise with no clear spoken words, output nothing.',
+        `Strictly transcribe only the clearly spoken words in this audio recording (${languageHint} or Akan/Twi/German/Dutch speech).`,
+        'Do not guess, invent, or continue speech. Output ONLY the exact spoken words.',
+        'If the audio contains only silence or noise with no intelligible spoken words, output [SILENCE].',
       ].join(' ');
 
       const contents = {
@@ -144,11 +144,17 @@ async function createApp() {
         } catch (err) {
           lastError = err;
           const msg = err instanceof Error ? err.message : String(err);
+          const upper = msg.toUpperCase();
           const canFallback =
-            msg.includes('404') ||
-            msg.includes('NOT_FOUND') ||
-            msg.includes('429') ||
-            msg.includes('RESOURCE_EXHAUSTED');
+            upper.includes('404') ||
+            upper.includes('NOT_FOUND') ||
+            upper.includes('429') ||
+            upper.includes('RESOURCE_EXHAUSTED') ||
+            upper.includes('503') ||
+            upper.includes('UNAVAILABLE') ||
+            upper.includes('HIGH DEMAND') ||
+            upper.includes('500') ||
+            upper.includes('INTERNAL');
           if (!canFallback) {
             throw err;
           }

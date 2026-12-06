@@ -8,7 +8,10 @@ import {
   VoiceCommandAction,
   VoiceDebugEntry,
 } from '../types/domain';
-import {encodeFramesToWav16kBase64} from '../utils/wavEncoder';
+import {
+  downsampleFramesTo16kFloat32,
+  encodePcm16kToWavBase64,
+} from '../utils/wavEncoder';
 
 export type VoiceListenerStatus = 'idle' | 'listening' | 'restarting' | 'error';
 export type MicDetectionState =
@@ -28,7 +31,9 @@ export type SpeechEngineStage =
   | 'text-received'
   | 'error';
 
-export type SpeechEngineMode = 'auto' | 'mic-stream' | 'browser-speech';
+export type SpeechEngineMode = 'auto' | 'local-whisper' | 'mic-stream' | 'browser-speech';
+export type ActiveEngineLabel = 'local-whisper' | 'mic-stream' | 'browser-speech';
+export type WhisperModelStatus = 'idle' | 'loading' | 'ready' | 'error';
 export type SpeechRecognitionLanguage = 'auto' | 'en-US' | 'en-GB' | 'de-DE' | 'nl-BE' | 'en-GH';
 
 interface SpeechRecognitionInstance extends EventTarget {
@@ -57,6 +62,16 @@ interface SpeechRecognitionEventLike {
       0: {transcript: string; confidence?: number};
     };
   };
+}
+
+interface WhisperWorkerResponse {
+  type: 'PROGRESS' | 'READY' | 'RESULT' | 'ERROR';
+  id?: number;
+  status?: string;
+  progress?: number;
+  file?: string;
+  transcript?: string;
+  error?: string;
 }
 
 function resolveSpeechLocale(
@@ -100,10 +115,10 @@ export function useVocalControl(
   const [voiceStatus, setVoiceStatus] = useState<VoiceListenerStatus>('idle');
   const [speechEngineStage, setSpeechEngineStage] = useState<SpeechEngineStage>('idle');
   const [speechEngineMode, setSpeechEngineMode] = useState<SpeechEngineMode>('auto');
-  const [activeEngineLabel, setActiveEngineLabel] = useState<'mic-stream' | 'browser-speech'>(
-    'mic-stream'
-  );
+  const [activeEngineLabel, setActiveEngineLabel] = useState<ActiveEngineLabel>('mic-stream');
   const [serverTranscriptionAvailable, setServerTranscriptionAvailable] = useState<boolean>(true);
+  const [whisperStatus, setWhisperStatus] = useState<WhisperModelStatus>('idle');
+  const [whisperProgress, setWhisperProgress] = useState<number | null>(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [speechLangSetting, setSpeechLangSetting] = useState<SpeechRecognitionLanguage>('auto');
 
@@ -137,6 +152,7 @@ export function useVocalControl(
   const activeVersionRef = useRef(activeVersion);
   const speechLangSettingRef = useRef(speechLangSetting);
   const speechEngineModeRef = useRef(speechEngineMode);
+  const activeEngineLabelRef = useRef<ActiveEngineLabel>(activeEngineLabel);
   const serverAvailableRef = useRef(serverTranscriptionAvailable);
   const forcedOfflineRef = useRef(forcedOffline);
   const parseVoiceRef = useRef(parseVoice);
@@ -148,7 +164,14 @@ export function useVocalControl(
   const processorNodeRef = useRef<ScriptProcessorNode | null>(null);
   const meterRafRef = useRef<number | null>(null);
 
-  // VAD & WAV Utterance Capture Refs
+  // Whisper Worker Refs
+  const whisperWorkerRef = useRef<Worker | null>(null);
+  const whisperReqIdRef = useRef(1);
+  const whisperPendingRef = useRef<
+    Map<number, {resolve: (text: string) => void; reject: (err: Error) => void}>
+  >(new Map());
+
+  // VAD & Utterance Capture Refs
   const captureVadEnabledRef = useRef(false);
   const preRollFramesRef = useRef<Float32Array[]>([]);
   const utteranceFramesRef = useRef<Float32Array[]>([]);
@@ -162,6 +185,7 @@ export function useVocalControl(
   activeVersionRef.current = activeVersion;
   speechLangSettingRef.current = speechLangSetting;
   speechEngineModeRef.current = speechEngineMode;
+  activeEngineLabelRef.current = activeEngineLabel;
   serverAvailableRef.current = serverTranscriptionAvailable;
   forcedOfflineRef.current = forcedOffline;
   parseVoiceRef.current = parseVoice;
@@ -170,15 +194,83 @@ export function useVocalControl(
 
   const speechLocale = resolveSpeechLocale(speechLangSetting, activeVersion);
 
-  const resolveEffectiveEngine = useCallback((): 'mic-stream' | 'browser-speech' => {
+  const resolveEffectiveEngine = useCallback((): ActiveEngineLabel => {
     const mode = speechEngineModeRef.current;
+    if (mode === 'local-whisper') return 'local-whisper';
     if (mode === 'browser-speech') return 'browser-speech';
     if (mode === 'mic-stream') return 'mic-stream';
     const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
-    if (serverAvailableRef.current && !forcedOfflineRef.current && isOnline) {
-      return 'mic-stream';
+    if (forcedOfflineRef.current || !isOnline || !serverAvailableRef.current) {
+      return 'local-whisper';
     }
-    return 'browser-speech';
+    return 'mic-stream';
+  }, []);
+
+  const ensureWhisperWorker = useCallback((): Worker => {
+    if (whisperWorkerRef.current) {
+      return whisperWorkerRef.current;
+    }
+    const worker = new Worker(new URL('../workers/whisper.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    worker.onmessage = (event: MessageEvent<WhisperWorkerResponse>) => {
+      const msg = event.data;
+      if (msg.type === 'PROGRESS') {
+        setWhisperStatus('loading');
+        if (typeof msg.progress === 'number') {
+          setWhisperProgress(msg.progress);
+        }
+        return;
+      }
+      if (msg.type === 'READY') {
+        setWhisperStatus('ready');
+        setWhisperProgress(100);
+        return;
+      }
+      if (msg.type === 'RESULT' && typeof msg.id === 'number') {
+        setWhisperStatus('ready');
+        const pending = whisperPendingRef.current.get(msg.id);
+        if (pending) {
+          whisperPendingRef.current.delete(msg.id);
+          pending.resolve(msg.transcript ?? '');
+        }
+        return;
+      }
+      if (msg.type === 'ERROR') {
+        if (typeof msg.id === 'number') {
+          const pending = whisperPendingRef.current.get(msg.id);
+          if (pending) {
+            whisperPendingRef.current.delete(msg.id);
+            pending.reject(new Error(msg.error || 'Local Whisper transcription failed.'));
+            return;
+          }
+        }
+        setWhisperStatus('error');
+        setSpeechError(msg.error || 'Could not load offline Whisper model.');
+      }
+    };
+    worker.onerror = () => {
+      setWhisperStatus('error');
+    };
+    whisperWorkerRef.current = worker;
+    return worker;
+  }, []);
+
+  const preloadWhisperModel = useCallback(() => {
+    setSpeechError(null);
+    setWhisperStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
+    const worker = ensureWhisperWorker();
+    worker.postMessage({type: 'LOAD'});
+  }, [ensureWhisperWorker]);
+
+  useEffect(() => {
+    return () => {
+      if (whisperWorkerRef.current) {
+        whisperWorkerRef.current.terminate();
+        whisperWorkerRef.current = null;
+      }
+      whisperPendingRef.current.clear();
+    };
   }, []);
 
   useEffect(() => {
@@ -348,25 +440,60 @@ export function useVocalControl(
     setVoiceLogs((prev) => [entry, ...prev].slice(0, 60));
   }, []);
 
+  const runLocalWhisperTranscribe = useCallback(
+    (pcm16k: Float32Array, language: string): Promise<string> => {
+      const worker = ensureWhisperWorker();
+      setWhisperStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
+      const id = whisperReqIdRef.current++;
+      // Transfer a clone so the caller buffer remains safe if retried
+      const copy = new Float32Array(pcm16k);
+      return new Promise((resolve, reject) => {
+        whisperPendingRef.current.set(id, {resolve, reject});
+        worker.postMessage({type: 'TRANSCRIBE', id, pcm16k: copy, language}, [copy.buffer]);
+      });
+    },
+    [ensureWhisperWorker]
+  );
+
   const transcribeCapturedFrames = useCallback(
     async (frames: Float32Array[], sampleRate: number, peakAmp: number) => {
       if (frames.length === 0 || peakAmp < 0.01) return;
-      const encoded = encodeFramesToWav16kBase64(frames, sampleRate);
-      if (!encoded || encoded.durationSec < MIN_UTTERANCE_SEC) return;
+      const resampled = downsampleFramesTo16kFloat32(frames, sampleRate);
+      if (!resampled || resampled.durationSec < MIN_UTTERANCE_SEC) return;
+
+      const lang = resolveSpeechLocale(speechLangSettingRef.current, activeVersionRef.current);
+      const useLocalFirst = activeEngineLabelRef.current === 'local-whisper';
 
       pendingTranscribesRef.current += 1;
       setIsTranscribing(true);
       setSpeechEngineStage('transcribing');
-      setInterimTranscript('Transcribing spoken audio...');
+      setInterimTranscript(
+        useLocalFirst
+          ? 'Transcribing locally (offline Whisper)...'
+          : 'Transcribing spoken audio...'
+      );
 
       try {
+        if (useLocalFirst) {
+          const text = (await runLocalWhisperTranscribe(resampled.pcm16k, lang)).trim();
+          if (text) {
+            setSpeechError(null);
+            setSpeechEngineStage('text-received');
+            await processTranscript(text);
+          } else {
+            setInterimTranscript('');
+          }
+          return;
+        }
+
+        const audioBase64 = encodePcm16kToWavBase64(resampled.pcm16k);
         const resp = await fetch('/api/transcribe-voice', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
-            audioBase64: encoded.base64,
+            audioBase64,
             mimeType: 'audio/wav',
-            language: resolveSpeechLocale(speechLangSettingRef.current, activeVersionRef.current),
+            language: lang,
           }),
         });
 
@@ -376,13 +503,30 @@ export function useVocalControl(
         };
 
         if (!resp.ok) {
-          const errMsg = payload.error || `Transcription request failed (${resp.status})`;
-          setSpeechError(errMsg);
-          setSpeechEngineStage('error');
           if (resp.status === 503) {
             setServerTranscriptionAvailable(false);
             serverAvailableRef.current = false;
           }
+
+          // In Auto mode, seamlessly fail over to free Local Whisper on any server outage/503/429
+          if (speechEngineModeRef.current === 'auto') {
+            setInterimTranscript('Server busy — transcribing with Local Whisper (free/offline)...');
+            setActiveEngineLabel('local-whisper');
+            activeEngineLabelRef.current = 'local-whisper';
+            const localText = (await runLocalWhisperTranscribe(resampled.pcm16k, lang)).trim();
+            setSpeechError(null);
+            if (localText) {
+              setSpeechEngineStage('text-received');
+              await processTranscript(localText);
+            } else {
+              setInterimTranscript('');
+            }
+            return;
+          }
+
+          const errMsg = payload.error || `Transcription request failed (${resp.status})`;
+          setSpeechError(errMsg);
+          setSpeechEngineStage('error');
           setInterimTranscript('');
           return;
         }
@@ -396,6 +540,30 @@ export function useVocalControl(
           setInterimTranscript('');
         }
       } catch (err) {
+        if (!useLocalFirst && speechEngineModeRef.current === 'auto') {
+          try {
+            setInterimTranscript('Switching to Local Whisper (free/offline)...');
+            setActiveEngineLabel('local-whisper');
+            activeEngineLabelRef.current = 'local-whisper';
+            const localText = (await runLocalWhisperTranscribe(resampled.pcm16k, lang)).trim();
+            setSpeechError(null);
+            if (localText) {
+              setSpeechEngineStage('text-received');
+              await processTranscript(localText);
+            } else {
+              setInterimTranscript('');
+            }
+            return;
+          } catch (localErr) {
+            const msg =
+              localErr instanceof Error ? localErr.message : 'Local Whisper transcription failed.';
+            setSpeechError(msg);
+            setSpeechEngineStage('error');
+            setInterimTranscript('');
+            return;
+          }
+        }
+
         const msg =
           err instanceof Error
             ? err.message
@@ -415,7 +583,7 @@ export function useVocalControl(
         }
       }
     },
-    [processTranscript]
+    [processTranscript, runLocalWhisperTranscribe]
   );
 
   const flushUtteranceIfActive = useCallback(
@@ -553,7 +721,6 @@ export function useVocalControl(
             const now = performance.now();
             const frameCopy = new Float32Array(input);
 
-            // Rolling buffer of recent ~2s audio for manual instant-transcribe button
             recentSpeechFramesRef.current.push(frameCopy);
             if (recentSpeechFramesRef.current.length > 50) {
               recentSpeechFramesRef.current.shift();
@@ -716,7 +883,7 @@ export function useVocalControl(
       if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
         setSpeechError(
           ev.error === 'service-not-allowed'
-            ? 'Browser speech recognition service is blocked in this frame. Switch Speech Engine to "Mic Stream" to transcribe directly from your mic.'
+            ? 'Browser speech service is blocked in this frame. Switch Engine to "Local Whisper (Free/Offline)".'
             : 'Microphone permission denied. Grant mic access in your browser.'
         );
         setMicDetectionState('denied');
@@ -728,7 +895,7 @@ export function useVocalControl(
         consecutiveErrorsRef.current += 1;
         if (consecutiveErrorsRef.current >= 2) {
           setSpeechError(
-            'Browser Speech API hit "audio-capture". Switch Engine to "Mic Stream" or check system mic.'
+            'Browser Speech API hit "audio-capture". Switch Engine to "Local Whisper (Free/Offline)".'
           );
           shouldRestartRef.current = false;
           setSpeechEngineStage('error');
@@ -737,7 +904,7 @@ export function useVocalControl(
       } else if (ev.error === 'network') {
         consecutiveErrorsRef.current += 1;
         setSpeechError(
-          'Browser Speech-to-Text network error. Switch Engine to "Mic Stream" for reliable transcription.'
+          'Browser Speech-to-Text network error. Switch Engine to "Local Whisper (Free/Offline)".'
         );
         if (consecutiveErrorsRef.current >= 2) {
           shouldRestartRef.current = false;
@@ -761,7 +928,7 @@ export function useVocalControl(
         void processTranscript(trailing);
       }
 
-      if (shouldRestartRef.current && activeEngineLabel === 'browser-speech') {
+      if (shouldRestartRef.current && activeEngineLabelRef.current === 'browser-speech') {
         setVoiceStatus('restarting');
         if (restartTimerRef.current !== null) {
           window.clearTimeout(restartTimerRef.current);
@@ -782,7 +949,9 @@ export function useVocalControl(
               if (testModeRef.current) setIsTestingVoice(true);
               else setIsListening(true);
             } else {
-              setSpeechError('Browser Speech Recognition paused. Use Mic Stream engine for uninterrupted transcription.');
+              setSpeechError(
+                'Browser Speech paused. Switch Engine to "Local Whisper (Free/Offline)" for uninterrupted capture.'
+              );
               shouldRestartRef.current = false;
               setIsListening(false);
               setIsTestingVoice(false);
@@ -795,7 +964,7 @@ export function useVocalControl(
     };
 
     return rec;
-  }, [activeEngineLabel, processTranscript, stopMicHardwareStream]);
+  }, [processTranscript, stopMicHardwareStream]);
 
   useEffect(() => {
     const rec = buildRecognizer();
@@ -870,9 +1039,9 @@ export function useVocalControl(
 
       const effective = resolveEffectiveEngine();
       setActiveEngineLabel(effective);
+      activeEngineLabelRef.current = effective;
 
-      if (effective === 'mic-stream') {
-        // Ensure Web Speech is stopped so there is zero audio capture contention
+      if (effective === 'local-whisper' || effective === 'mic-stream') {
         if (recRef.current) {
           try {
             recRef.current.stop();
@@ -880,12 +1049,14 @@ export function useVocalControl(
             // ignore
           }
         }
+        if (effective === 'local-whisper') {
+          preloadWhisperModel();
+        }
         setVoiceStatus('listening');
         void acquireMicHardwareStream(selectedMicIdRef.current, true);
         return;
       }
 
-      // Browser Speech Recognition fallback mode (offline / forced browser-speech)
       const rec = recRef.current;
       if (rec) {
         try {
@@ -902,7 +1073,7 @@ export function useVocalControl(
         }
       } else {
         setSpeechError(
-          'Browser Speech Recognition is unavailable in this browser. Switch Speech Engine to "Mic Stream".'
+          'Browser Speech Recognition is unavailable here. Switch Engine to "Local Whisper (Free/Offline)".'
         );
         setVoiceStatus('error');
         setSpeechEngineStage('error');
@@ -918,7 +1089,7 @@ export function useVocalControl(
         }
       }, 180);
     },
-    [acquireMicHardwareStream, resolveEffectiveEngine]
+    [acquireMicHardwareStream, preloadWhisperModel, resolveEffectiveEngine]
   );
 
   const toggleListening = useCallback(() => {
@@ -961,10 +1132,10 @@ export function useVocalControl(
       void offlineStore.setSetting('selectedMicId', deviceId);
 
       if (shouldRestartRef.current || isTestingVoice) {
-        await acquireMicHardwareStream(deviceId, activeEngineLabel === 'mic-stream');
+        await acquireMicHardwareStream(deviceId, activeEngineLabelRef.current !== 'browser-speech');
       }
     },
-    [acquireMicHardwareStream, activeEngineLabel, isTestingVoice]
+    [acquireMicHardwareStream, isTestingVoice]
   );
 
   const changeSpeechLangSetting = useCallback((lang: SpeechRecognitionLanguage) => {
@@ -981,6 +1152,9 @@ export function useVocalControl(
       setSpeechEngineMode(mode);
       speechEngineModeRef.current = mode;
       void offlineStore.setSetting('speechEngineMode', mode);
+      if (mode === 'local-whisper') {
+        preloadWhisperModel();
+      }
       if (shouldRestartRef.current || testModeRef.current) {
         const wasTest = testModeRef.current;
         stopAllCapture();
@@ -989,7 +1163,7 @@ export function useVocalControl(
         }, 60);
       }
     },
-    [startCapture, stopAllCapture]
+    [preloadWhisperModel, startCapture, stopAllCapture]
   );
 
   const refreshMicrophones = useCallback(async () => {
@@ -1024,6 +1198,9 @@ export function useVocalControl(
     activeEngineLabel,
     changeSpeechEngineMode,
     serverTranscriptionAvailable,
+    whisperStatus,
+    whisperProgress,
+    preloadWhisperModel,
     isTranscribing,
     speechLocale,
     speechLangSetting,

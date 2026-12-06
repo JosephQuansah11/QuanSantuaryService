@@ -18,11 +18,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ActiveEngineLabel,
   MicDetectionState,
   SpeechEngineMode,
   SpeechEngineStage,
   SpeechRecognitionLanguage,
   VoiceListenerStatus,
+  WhisperModelStatus,
 } from '../hooks/useVocalControl';
 import {
   MicrophoneDeviceOption,
@@ -39,7 +41,10 @@ interface VoiceControlModalProps {
   voiceStatus: VoiceListenerStatus;
   speechEngineStage: SpeechEngineStage;
   speechEngineMode: SpeechEngineMode;
-  activeEngineLabel: 'mic-stream' | 'browser-speech';
+  activeEngineLabel: ActiveEngineLabel;
+  whisperStatus: WhisperModelStatus;
+  whisperProgress: number | null;
+  onPreloadWhisper: () => void;
   isTranscribing: boolean;
   onChangeSpeechEngineMode: (mode: SpeechEngineMode) => void;
   onTranscribeNow: () => void;
@@ -166,6 +171,9 @@ export const VoiceControlModal: React.FC<VoiceControlModalProps> = ({
   speechEngineStage,
   speechEngineMode,
   activeEngineLabel,
+  whisperStatus,
+  whisperProgress,
+  onPreloadWhisper,
   isTranscribing,
   onChangeSpeechEngineMode,
   onTranscribeNow,
@@ -358,8 +366,9 @@ export const VoiceControlModal: React.FC<VoiceControlModalProps> = ({
                 onChange={(e) => onChangeSpeechEngineMode(e.target.value as SpeechEngineMode)}
                 className="rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 px-2 py-1.5 text-xs text-stone-900 dark:text-stone-100"
               >
-                <option value="auto">Auto (Mic Stream + Offline)</option>
-                <option value="mic-stream">Mic Stream (Selected Mic)</option>
+                <option value="auto">Auto (Server + Free Local Failover)</option>
+                <option value="local-whisper">Local Whisper (Free · No API Key · Offline)</option>
+                <option value="mic-stream">Server Mic Stream (Cloud)</option>
                 <option value="browser-speech">Browser Speech API</option>
               </select>
 
@@ -428,8 +437,12 @@ export const VoiceControlModal: React.FC<VoiceControlModalProps> = ({
               ·
             </span>
             <span className="text-stone-600 dark:text-stone-400">
-              {activeEngineLabel === 'mic-stream' ? 'Mic Stream' : 'Browser Speech'}:{' '}
-              <strong>{formatEngineStage(speechEngineStage)}</strong> ({speechLocale})
+              {activeEngineLabel === 'local-whisper'
+                ? 'Local Whisper (Free · Offline)'
+                : activeEngineLabel === 'mic-stream'
+                  ? 'Server Mic Stream'
+                  : 'Browser Speech'}
+              : <strong>{formatEngineStage(speechEngineStage)}</strong> ({speechLocale})
             </span>
           </div>
 
@@ -480,6 +493,30 @@ export const VoiceControlModal: React.FC<VoiceControlModalProps> = ({
             </div>
           )}
 
+          {(activeEngineLabel === 'local-whisper' || whisperStatus !== 'idle') && (
+            <div className="rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-900/60 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-3">
+              <span className="text-stone-700 dark:text-stone-300">
+                {whisperStatus === 'ready'
+                  ? 'Local Whisper (Quantized ONNX) ready — 100% free, zero API key, works offline.'
+                  : whisperStatus === 'loading'
+                    ? `Downloading & caching Local Whisper model in browser (${whisperProgress ?? 0}%)...`
+                    : whisperStatus === 'error'
+                      ? 'Could not load Local Whisper model. Check internet for first download or pick another engine.'
+                      : 'Local Whisper (no API key) downloads ~45 MB once and runs offline inside your browser.'}
+              </span>
+              {whisperStatus !== 'ready' && (
+                <button
+                  type="button"
+                  onClick={onPreloadWhisper}
+                  disabled={whisperStatus === 'loading'}
+                  className="rounded-md border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-800 px-2.5 py-1 text-xs font-medium hover:bg-stone-100 dark:hover:bg-stone-700 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                >
+                  {whisperStatus === 'loading' ? 'Loading...' : 'Preload Offline Model'}
+                </button>
+              )}
+            </div>
+          )}
+
           {speechError && (
             <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
@@ -503,7 +540,7 @@ export const VoiceControlModal: React.FC<VoiceControlModalProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {isTestingVoice && activeEngineLabel === 'mic-stream' && (
+                    {isTestingVoice && activeEngineLabel !== 'browser-speech' && (
                       <button
                         type="button"
                         onClick={onTranscribeNow}
@@ -587,9 +624,9 @@ export const VoiceControlModal: React.FC<VoiceControlModalProps> = ({
 
                   <p className="text-base font-medium text-stone-900 dark:text-stone-100 min-h-[24px]">
                     {isTranscribing
-                      ? 'Transcribing spoken audio...'
+                      ? interimTranscript || 'Transcribing spoken audio...'
                       : interimTranscript
-                        ? activeEngineLabel === 'mic-stream'
+                        ? activeEngineLabel !== 'browser-speech'
                           ? interimTranscript
                           : `Hearing live: "${interimTranscript}"`
                         : visibleTestSpeech

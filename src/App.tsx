@@ -729,6 +729,9 @@ export default function App() {
     speechEngineMode,
     activeEngineLabel,
     changeSpeechEngineMode,
+    whisperStatus,
+    whisperProgress,
+    preloadWhisperModel,
     isTranscribing,
     speechLocale,
     speechLangSetting,
@@ -1517,11 +1520,11 @@ export default function App() {
 
               {isTranscribing ? (
                 <span className="text-amber-700 dark:text-amber-300 font-medium truncate">
-                  Transcribing spoken audio...
+                  {interimTranscript || 'Transcribing spoken audio...'}
                 </span>
               ) : interimTranscript ? (
                 <span className="text-amber-700 dark:text-amber-300 font-medium truncate">
-                  {activeEngineLabel === 'mic-stream'
+                  {activeEngineLabel !== 'browser-speech'
                     ? interimTranscript
                     : `Hearing live: "${interimTranscript}"`}
                 </span>
@@ -1727,6 +1730,9 @@ export default function App() {
         speechEngineStage={speechEngineStage}
         speechEngineMode={speechEngineMode}
         activeEngineLabel={activeEngineLabel}
+        whisperStatus={whisperStatus}
+        whisperProgress={whisperProgress}
+        onPreloadWhisper={preloadWhisperModel}
         isTranscribing={isTranscribing}
         onChangeSpeechEngineMode={changeSpeechEngineMode}
         onTranscribeNow={transcribeNow}

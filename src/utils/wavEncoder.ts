@@ -1,12 +1,12 @@
 /**
  * Downsamples Float32 PCM frames from an AudioContext sample rate to 16 kHz
- * mono 16-bit PCM RIFF/WAVE and returns base64 for speech transcription.
+ * mono Float32Array (for in-browser Whisper) and 16-bit PCM RIFF/WAVE base64.
  */
 
-export function encodeFramesToWav16kBase64(
+export function downsampleFramesTo16kFloat32(
   frames: Float32Array[],
   inputSampleRate: number
-): {base64: string; durationSec: number} | null {
+): {pcm16k: Float32Array; durationSec: number} | null {
   let totalSamples = 0;
   for (const frame of frames) {
     totalSamples += frame.length;
@@ -46,6 +46,14 @@ export function encodeFramesToWav16kBase64(
     }
   }
 
+  return {
+    pcm16k: pcmFloat,
+    durationSec: pcmFloat.length / targetSampleRate,
+  };
+}
+
+export function encodePcm16kToWavBase64(pcmFloat: Float32Array): string {
+  const targetSampleRate = 16000;
   const dataByteLength = pcmFloat.length * 2;
   const buffer = new ArrayBuffer(44 + dataByteLength);
   const view = new DataView(buffer);
@@ -54,13 +62,13 @@ export function encodeFramesToWav16kBase64(
   view.setUint32(4, 36 + dataByteLength, true);
   writeAscii(view, 8, 'WAVE');
   writeAscii(view, 12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // PCM format
-  view.setUint16(22, 1, true); // mono
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, targetSampleRate, true);
-  view.setUint32(28, targetSampleRate * 2, true); // byte rate
-  view.setUint16(32, 2, true); // block align
-  view.setUint16(34, 16, true); // bits per sample
+  view.setUint32(28, targetSampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
   writeAscii(view, 36, 'data');
   view.setUint32(40, dataByteLength, true);
 
@@ -72,11 +80,18 @@ export function encodeFramesToWav16kBase64(
     writePos += 2;
   }
 
-  const bytes = new Uint8Array(buffer);
-  const base64 = uint8ToBase64(bytes);
+  return uint8ToBase64(new Uint8Array(buffer));
+}
+
+export function encodeFramesToWav16kBase64(
+  frames: Float32Array[],
+  inputSampleRate: number
+): {base64: string; durationSec: number} | null {
+  const resampled = downsampleFramesTo16kFloat32(frames, inputSampleRate);
+  if (!resampled) return null;
   return {
-    base64,
-    durationSec: pcmFloat.length / targetSampleRate,
+    base64: encodePcm16kToWavBase64(resampled.pcm16k),
+    durationSec: resampled.durationSec,
   };
 }
 
