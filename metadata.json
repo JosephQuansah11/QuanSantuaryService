@@ -1,0 +1,6 @@
+{
+  "name": "Sanctuary Presenter",
+  "description": "Voice-controlled Bible and SDA Hymnal presentation studio with local folder audio sync, concurrent audio playback, multi-language scripture, custom themes, and full offline PWA support.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
